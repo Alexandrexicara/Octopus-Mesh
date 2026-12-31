@@ -1,34 +1,36 @@
 # Octopus Mesh
 
-Aplicativo Android experimental de comunicação local, sem internet e sem roteador, usando o rádio Bluetooth Low Energy (BLE) já integrado ao celular.
+Protótipo Android de mensagens locais entre celulares, sem internet e sem Wi-Fi. O transporte atual usa Bluetooth Low Energy (BLE) integrado ao próprio aparelho.
 
-## Estado real da versão 0.2.0
+## O que está implementado no código
 
-- Projeto Android em Kotlin.
-- Usa somente Bluetooth LE para descoberta inicial; não usa Wi-Fi, internet, servidor ou API externa.
-- O aplicativo anuncia um identificador Octopus e procura outros aparelhos anunciando o mesmo serviço.
-- A tela mostra a quantidade de nós Octopus detectados.
-- **Ainda não envia mensagens entre aparelhos nem faz retransmissão multi-hop.** Essa é a próxima implementação, que exige estabelecer conexões GATT e implementar fila, TTL e deduplicação.
+- Anúncio e busca BLE pelo UUID privado do Octopus.
+- Serviço GATT com característica de mensagens e notificações.
+- Conexão GATT com nós detectados.
+- Envio de texto de até 120 caracteres.
+- Encaminhamento por nós conectados com ID único e limite de oito saltos para reduzir loops.
+- Interface de início/parada, contador de conexões e registro de atividade.
+- Nenhuma API externa, servidor, conta, Wi-Fi ou permissão de internet.
 
-## Limites técnicos
+## Limitações conhecidas
 
-BLE é rádio de curto alcance. Em condições favoráveis alguns aparelhos podem alcançar distâncias maiores, mas não há garantia de 100 metros por salto. O alcance real depende da potência e sensibilidade dos aparelhos, antenas, interferência e obstáculos. Uma rede com vários saltos pode ampliar a cobertura somente quando cada par de nós consegue estabelecer seu próprio enlace.
+É um protótipo de comunicação BLE e encaminhamento inicial. Ainda precisa de validação em aparelhos reais. O BLE tem alcance variável; 100 metros por salto não é garantido. Android pode restringir varredura e conexões em segundo plano. A versão atual deve permanecer aberta e em primeiro plano durante os testes.
 
-## Requisitos
+A implementação ainda não é um mensageiro seguro de produção: não tem criptografia ponta a ponta, identidade autenticada, confirmação de entrega, persistência nem controle avançado de congestionamento. Não use para informações sensíveis.
 
-- Android Studio
-- JDK 17
-- Android SDK 35
-- Dois ou mais celulares Android com Bluetooth LE
+## Compilar
 
-## Teste inicial
+Abra o projeto no Android Studio com JDK 17 e Android SDK 35, sincronize o Gradle e execute em dois ou mais celulares Android que suportem BLE.
+
+O workflow GitHub Actions em `.github/workflows/android-build.yml` tenta compilar o APK debug e publica o APK como artefato quando a compilação passa.
+
+## Primeiro teste
 
 1. Instale o mesmo APK em dois celulares.
-2. Ative Bluetooth nos dois.
-3. Abra o Octopus Mesh e conceda as permissões.
-4. Toque em **Iniciar rede local** nos dois.
-5. Observe se cada aparelho detecta o anúncio do outro.
+2. Ative Bluetooth e conceda as permissões solicitadas.
+3. Mantenha os dois aplicativos abertos.
+4. Toque em **LIGAR REDE** nos dois aparelhos.
+5. Aguarde a conexão aparecer no contador.
+6. Envie uma mensagem de um aparelho para o outro.
 
-Este teste valida apenas a descoberta BLE, não o envio de mensagens. O app deve permanecer aberto durante esta primeira prova.
-
-Consulte `docs/ARCHITECTURE.md` para o plano técnico.
+O teste de três aparelhos verifica a retransmissão multi-hop: A envia, B recebe e encaminha, C recebe. O resultado depende das conexões BLE que cada modelo Android conseguir manter.
