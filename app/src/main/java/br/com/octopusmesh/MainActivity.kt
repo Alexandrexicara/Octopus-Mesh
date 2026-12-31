@@ -1,234 +1,329 @@
 package br.com.octopusmesh
 
 import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.AdvertiseCallback
-import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertiseSettings
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
+import android.bluetooth.*
+import android.bluetooth.le.*
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelUuid
 import android.view.Gravity
 import android.view.ViewGroup
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        private val SERVICE = UUID.fromString("8f6d2b10-7a41-4f3c-9d6e-2c7a4f0b1001")
+        private val MESSAGE = UUID.fromString("8f6d2b10-7a41-4f3c-9d6e-2c7a4f0b1002")
+        private const val REQUEST = 1001
+        private const val MAX_HOPS = 8
+    }
+
     private lateinit var status: TextView
-    private lateinit var peers: TextView
+    private lateinit var peersView: TextView
     private lateinit var log: TextView
-    private val seenPeers = linkedMapOf<String, Int>()
+    private lateinit var input: EditText
+    private val nodeId = UUID.randomUUID().toString()
+    private val seen = ConcurrentHashMap.newKeySet<String>()
+    private val connected = ConcurrentHashMap<String, BluetoothGatt>()
+    private val ready = ConcurrentHashMap.newKeySet<String>()
+    private val discovered = ConcurrentHashMap.newKeySet<String>()
+    private var server: BluetoothGattServer? = null
+    private var characteristic: BluetoothGattCharacteristic? = null
     private var running = false
 
-    private val serviceUuid = ParcelUuid.fromString("8f6d2b10-7a41-4f3c-9d6e-2c7a4f0b1001")
-    private val bluetoothAdapter: BluetoothAdapter?
+    private val adapter: BluetoothAdapter?
         get() = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val key = result.device.address
-            seenPeers[key] = result.rssi
+    private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onConnectionStateChange(device: BluetoothDevice, statusCode: Int, newState: Int) {
             runOnUiThread {
-                peers.text = "Aparelhos Octopus detectados: ${seenPeers.size}"
-                appendLog("Sinal de um nó próximo: RSSI ${result.rssi} dBm")
+                appendLog(if (newState == BluetoothProfile.STATE_CONNECTED) "Nó conectado: ${device.address}"
+                else "Nó desconectado: ${device.address}")
+                updatePeers()
             }
         }
 
-        override fun onScanFailed(errorCode: Int) {
-            runOnUiThread { appendLog("Falha na busca Bluetooth LE: código $errorCode") }
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
+        ) {
+            val accepted = characteristic.uuid == MESSAGE && offset == 0
+            if (responseNeeded) server?.sendResponse(
+                device, requestId, if (accepted) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_INVALID_OFFSET,
+                0, null
+            )
+            if (accepted) handlePacket(value, device.address)
+        }
+
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
+            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
+        ) {
+            val ok = descriptor.uuid == CLIENT_CONFIG && offset == 0
+            if (ok) descriptor.value = value
+            if (responseNeeded) server?.sendResponse(
+                device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE,
+                0, null
+            )
         }
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            runOnUiThread { appendLog("Este celular está anunciando o nó Octopus.") }
+    private val CLIENT_CONFIG = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device
+            if (device.address == adapter?.address || !discovered.add(device.address)) return
+            runOnUiThread { appendLog("Encontrado nó: ${device.address} (${result.rssi} dBm)") }
+            try { device.connectGatt(this@MainActivity, false, clientCallback, BluetoothDevice.TRANSPORT_LE) }
+            catch (e: SecurityException) { runOnUiThread { appendLog("Permissão de conexão negada.") } }
+        }
+        override fun onScanFailed(errorCode: Int) {
+            runOnUiThread { appendLog("Busca BLE falhou: $errorCode") }
+        }
+    }
+
+    private val clientCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(gatt: BluetoothGatt, statusCode: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED && statusCode == BluetoothGatt.GATT_SUCCESS) {
+                connected[gatt.device.address] = gatt
+                try { gatt.discoverServices() } catch (_: SecurityException) {}
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                ready.remove(gatt.device.address)
+                connected.remove(gatt.device.address)
+                discovered.remove(gatt.device.address)
+                gatt.close()
+            }
+            runOnUiThread { updatePeers() }
         }
 
-        override fun onStartFailure(errorCode: Int) {
-            runOnUiThread { appendLog("Não foi possível anunciar. Código $errorCode") }
+        override fun onServicesDiscovered(gatt: BluetoothGatt, statusCode: Int) {
+            if (statusCode != BluetoothGatt.GATT_SUCCESS) return
+            val ch = gatt.getService(SERVICE)?.getCharacteristic(MESSAGE) ?: return
+            try {
+                gatt.setCharacteristicNotification(ch, true)
+                val cccd = ch.getDescriptor(CLIENT_CONFIG) ?: return
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                if (Build.VERSION.SDK_INT >= 33) {
+                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    gatt.writeDescriptor(cccd)
+                }
+                ready.add(gatt.device.address)
+                runOnUiThread { appendLog("Canal de mensagens pronto: ${gatt.device.address}"); updatePeers() }
+            } catch (e: SecurityException) {
+                runOnUiThread { appendLog("Permissão GATT negada.") }
+            }
+        }
+
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            handlePacket(value, gatt.device.address)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            ch.value?.let { handlePacket(it, gatt.device.address) }
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, statusCode: Int) {
+            if (statusCode != BluetoothGatt.GATT_SUCCESS) runOnUiThread {
+                appendLog("Falha ao encaminhar para ${gatt.device.address}")
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildScreen()
-        updateStatus("Desligado. Toque em Iniciar rede local.")
+        updateStatus("Desligado. Inicie a rede nos celulares.")
     }
 
     override fun onDestroy() {
-        stopMeshDiscovery()
+        stopMesh()
         super.onDestroy()
     }
 
     private fun buildScreen() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(28, 36, 28, 24)
+            setPadding(22, 28, 22, 18)
             setBackgroundColor(0xFF101018.toInt())
         }
         root.addView(TextView(this).apply {
-            text = "OCTOPUS MESH"
-            textSize = 25f
+            text = "OCTOPUS MESH"; textSize = 25f; gravity = Gravity.CENTER
             setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
         }, matchWidth())
-
         root.addView(TextView(this).apply {
-            text = "Rede local por rádio Bluetooth LE • sem internet"
-            textSize = 14f
+            text = "Rádio local entre celulares • sem internet e sem Wi-Fi"
+            textSize = 14f; gravity = Gravity.CENTER; setPadding(0, 8, 0, 18)
             setTextColor(0xFFB8B4C8.toInt())
-            gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 24)
         }, matchWidth())
-
         status = TextView(this).apply {
-            textSize = 16f
-            setTextColor(0xFFB9F6CA.toInt())
-            setPadding(14, 14, 14, 14)
+            textSize = 15f; setTextColor(0xFFB9F6CA.toInt()); setPadding(12, 12, 12, 12)
             setBackgroundColor(0xFF20202B.toInt())
         }
         root.addView(status, matchWidth())
-
-        peers = TextView(this).apply {
-            text = "Aparelhos Octopus detectados: 0"
-            textSize = 16f
-            setTextColor(0xFFFFFFFF.toInt())
-            setPadding(4, 18, 4, 18)
+        peersView = TextView(this).apply {
+            textSize = 15f; setTextColor(0xFFFFFFFF.toInt()); setPadding(2, 12, 2, 12)
         }
-        root.addView(peers, matchWidth())
-
+        root.addView(peersView, matchWidth())
         root.addView(Button(this).apply {
-            text = "Iniciar rede local"
-            isAllCaps = false
-            setOnClickListener { ensurePermissionsAndStart() }
+            text = "LIGAR REDE"; isAllCaps = false
+            setOnClickListener { checkPermissionsAndStart() }
         }, matchWidth())
-
         root.addView(Button(this).apply {
-            text = "Parar rede"
-            isAllCaps = false
-            setOnClickListener { stopMeshDiscovery() }
+            text = "DESLIGAR REDE"; isAllCaps = false
+            setOnClickListener { stopMesh() }
         }, matchWidth())
-
+        input = EditText(this).apply {
+            hint = "Digite sua mensagem"; setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0xFF9994A8.toInt())
+        }
+        root.addView(input, matchWidth())
+        root.addView(Button(this).apply {
+            text = "ENVIAR PARA A REDE"; isAllCaps = false
+            setOnClickListener {
+                val message = input.text.toString().trim()
+                if (message.isNotEmpty()) {
+                    val packet = JSONObject().put("id", UUID.randomUUID().toString())
+                        .put("from", nodeId).put("text", message).put("hops", 0).toString()
+                    handlePacket(packet.toByteArray(Charsets.UTF_8), null)
+                    input.text.clear()
+                }
+            }
+        }, matchWidth())
         root.addView(TextView(this).apply {
-            text = "Atividade"
-            textSize = 18f
-            setTextColor(0xFFFFFFFF.toInt())
-            setPadding(0, 18, 0, 8)
+            text = "Mensagens e atividade"; textSize = 17f; setTextColor(0xFFFFFFFF.toInt())
+            setPadding(0, 14, 0, 6)
         }, matchWidth())
-
         log = TextView(this).apply {
-            textSize = 14f
-            setTextColor(0xFFE5E1EF.toInt())
-            setPadding(12, 12, 12, 12)
-            text = "Aguardando início da rede."
-            setBackgroundColor(0xFF20202B.toInt())
+            text = "Aguardando início."; textSize = 14f; setTextColor(0xFFE5E1EF.toInt())
+            setPadding(10, 10, 10, 10); setBackgroundColor(0xFF20202B.toInt())
         }
         root.addView(ScrollView(this).apply { addView(log) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+        updatePeers()
     }
 
-    private fun ensurePermissionsAndStart() {
-        val required = if (Build.VERSION.SDK_INT >= 31) {
-            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+    private fun checkPermissionsAndStart() {
+        val required = if (Build.VERSION.SDK_INT >= 31) listOf(
+            Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
         val missing = required.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
-        } else {
-            startMeshDiscovery()
-        }
+        if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQUEST)
+        else startMesh()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-            startMeshDiscovery()
-        } else if (requestCode == 1001) {
-            updateStatus("Permissões necessárias não foram concedidas.")
-        }
+        if (requestCode == REQUEST && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startMesh()
+        else if (requestCode == REQUEST) updateStatus("Permissões Bluetooth necessárias não concedidas.")
     }
 
     @Suppress("MissingPermission")
-    private fun startMeshDiscovery() {
+    private fun startMesh() {
         if (running) return
-        val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
-            updateStatus("Ative o Bluetooth do celular para usar o rádio local.")
-            return
-        }
-        val scanner = adapter.bluetoothLeScanner
-        val advertiser = adapter.bluetoothLeAdvertiser
-        if (scanner == null || advertiser == null) {
-            updateStatus("Este celular não oferece busca e anúncio Bluetooth LE.")
-            return
-        }
-
-        seenPeers.clear()
-        val filter = ScanFilter.Builder().setServiceUuid(serviceUuid).build()
-        val scanSettings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        val advertiseSettings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-            .setConnectable(true)
-            .build()
-        val advertiseData = AdvertiseData.Builder()
-            .addServiceUuid(serviceUuid)
-            .setIncludeDeviceName(false)
-            .build()
-
+        val a = adapter
+        if (a == null || !a.isEnabled) { updateStatus("Ative o Bluetooth do celular."); return }
         try {
-            scanner.startScan(listOf(filter), scanSettings, scanCallback)
-            advertiser.startAdvertising(advertiseSettings, advertiseData, advertiseCallback)
+            val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val ch = BluetoothGattCharacteristic(
+                MESSAGE,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
+            )
+            ch.addDescriptor(BluetoothGattDescriptor(CLIENT_CONFIG, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE))
+            service.addCharacteristic(ch)
+            characteristic = ch
+            server = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).openGattServer(this, serverCallback)
+            if (server?.addService(service) != true) { updateStatus("Não foi possível abrir o serviço BLE."); return }
+            val settings = AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build()
+            val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
+            a.bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+            val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()
+            val scan = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            a.bluetoothLeScanner?.startScan(listOf(filter), scan, scanCallback)
             running = true
-            updateStatus("Buscando outros nós e anunciando este celular.")
-            appendLog("Rede local iniciada. Nenhuma internet ou roteador é usado.")
-        } catch (e: SecurityException) {
-            updateStatus("Permissão de rádio negada pelo Android.")
+            updateStatus("Ativo: anunciando e procurando outros celulares.")
+            appendLog("Rede BLE iniciada. Mensagens podem ser encaminhadas pelos nós conectados.")
         } catch (e: Exception) {
-            updateStatus("Não foi possível iniciar o rádio: ${e.message}")
+            updateStatus("Erro ao iniciar BLE: ${e.message}")
+            appendLog("Confira Bluetooth e permissões.")
         }
+    }
+
+    private fun handlePacket(bytes: ByteArray, incomingAddress: String?) {
+        val packet = try { JSONObject(String(bytes, Charsets.UTF_8)) } catch (_: Exception) { return }
+        val id = packet.optString("id")
+        if (id.isBlank() || !seen.add(id)) return
+        val hops = packet.optInt("hops", 0)
+        val from = packet.optString("from")
+        val text = packet.optString("text")
+        runOnUiThread { appendLog("[$from] $text (salto ${hops})") }
+        if (hops >= MAX_HOPS || !running) return
+        packet.put("hops", hops + 1)
+        val outgoing = packet.toString().toByteArray(Charsets.UTF_8)
+        connected.entries.forEach { (address, gatt) ->
+            if (address != incomingAddress && ready.contains(address)) writePacket(gatt, outgoing)
+        }
+        val notify = characteristic ?: return
+        try {
+            notify.value = outgoing
+            server?.connectedDevices?.filter { it.address != incomingAddress }?.forEach { device ->
+                if (Build.VERSION.SDK_INT >= 33) server?.notifyCharacteristicChanged(device, notify, false, outgoing)
+                else {
+                    @Suppress("DEPRECATION")
+                    server?.notifyCharacteristicChanged(device, notify, false)
+                }
+            }
+        } catch (_: Exception) { }
+    }
+
+    @Suppress("DEPRECATION", "MissingPermission")
+    private fun writePacket(gatt: BluetoothGatt, bytes: ByteArray) {
+        val ch = gatt.getService(SERVICE)?.getCharacteristic(MESSAGE) ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= 33) gatt.writeCharacteristic(
+                ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            ) else {
+                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                ch.value = bytes
+                gatt.writeCharacteristic(ch)
+            }
+        } catch (_: Exception) { }
     }
 
     @Suppress("MissingPermission")
-    private fun stopMeshDiscovery() {
-        val adapter = bluetoothAdapter
-        try {
-            adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-            adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
-        } catch (_: Exception) { }
-        running = false
-        updateStatus("Rede local parada.")
-        appendLog("Busca e anúncio interrompidos.")
+    private fun stopMesh() {
+        try { adapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
+        try { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+        connected.values.forEach { try { it.disconnect(); it.close() } catch (_: Exception) {} }
+        connected.clear(); ready.clear(); discovered.clear()
+        try { server?.close() } catch (_: Exception) {}
+        server = null; running = false
+        updateStatus("Rede desligada.")
+        updatePeers()
     }
 
-    private fun updateStatus(value: String) {
-        status.text = "STATUS: $value"
+    private fun updatePeers() {
+        peersView.text = "Conexões GATT prontas: ${ready.size} • Nós encontrados: ${discovered.size}"
     }
 
-    private fun appendLog(value: String) {
-        log.append("\n• $value")
-    }
-
+    private fun updateStatus(value: String) { status.text = "STATUS: $value" }
+    private fun appendLog(value: String) { log.append("\n• $value") }
     private fun matchWidth() = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
     )
