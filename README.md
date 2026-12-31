@@ -1,38 +1,34 @@
 # Octopus Mesh
 
-Aplicativo Android experimental de comunicação local, sem depender de internet para trocar mensagens entre aparelhos próximos.
+Aplicativo Android experimental de comunicação local, sem internet e sem roteador, usando o rádio Bluetooth Low Energy (BLE) já integrado ao celular.
 
-## Objetivo
-Criar uma rede comunitária em que cada aparelho participante possa encaminhar mensagens para outros aparelhos conectados, formando múltiplos saltos (multi-hop).
+## Estado real da versão 0.2.0
 
-## Estado atual
-Esta primeira versão prepara a estrutura Android e a camada inicial de comunicação local com Google Nearby Connections. Ela ainda é um protótipo: retransmissão multi-hop, execução confiável em segundo plano, armazenamento local, criptografia ponta a ponta e testes de alcance precisam ser implementados e validados.
+- Projeto Android em Kotlin.
+- Usa somente Bluetooth LE para descoberta inicial; não usa Wi-Fi, internet, servidor ou API externa.
+- O aplicativo anuncia um identificador Octopus e procura outros aparelhos anunciando o mesmo serviço.
+- A tela mostra a quantidade de nós Octopus detectados.
+- **Ainda não envia mensagens entre aparelhos nem faz retransmissão multi-hop.** Essa é a próxima implementação, que exige estabelecer conexões GATT e implementar fila, TTL e deduplicação.
 
-## Tecnologias
-- Kotlin e Android nativo
-- Google Nearby Connections (Bluetooth, BLE e Wi-Fi por baixo dos panos)
-- Protocolo de mensagens com ID único, TTL e prevenção de duplicatas (a implementar)
-- Room/SQLite para histórico local (próxima etapa)
-- Backend opcional futuro para cadastro e sincronização, sem ser necessário para comunicação local
-- LoRa como possível integração futura com hardware dedicado
+## Limites técnicos
+
+BLE é rádio de curto alcance. Em condições favoráveis alguns aparelhos podem alcançar distâncias maiores, mas não há garantia de 100 metros por salto. O alcance real depende da potência e sensibilidade dos aparelhos, antenas, interferência e obstáculos. Uma rede com vários saltos pode ampliar a cobertura somente quando cada par de nós consegue estabelecer seu próprio enlace.
 
 ## Requisitos
+
 - Android Studio
 - JDK 17
 - Android SDK 35
-- Celulares Android com Google Play Services para testar Nearby Connections
+- Dois ou mais celulares Android com Bluetooth LE
 
-## Abrir o projeto
-1. Baixe ou clone este repositório.
-2. Abra a pasta no Android Studio.
-3. Aguarde o Gradle sincronizar.
-4. Execute em dois celulares Android reais para os testes de comunicação.
+## Teste inicial
 
-## Princípios
-- O modo local deve funcionar sem internet.
-- Não exigir conta ou servidor para trocar mensagens localmente.
-- Não prometer alcance fixo: distância depende do aparelho, antenas, ambiente e obstáculos.
-- Pedir consentimento antes de conectar aparelhos desconhecidos.
-- Nunca retransmitir mensagens indefinidamente: usar identificador único e limite de saltos.
+1. Instale o mesmo APK em dois celulares.
+2. Ative Bluetooth nos dois.
+3. Abra o Octopus Mesh e conceda as permissões.
+4. Toque em **Iniciar rede local** nos dois.
+5. Observe se cada aparelho detecta o anúncio do outro.
 
-Consulte docs/ARCHITECTURE.md para o desenho técnico.
+Este teste valida apenas a descoberta BLE, não o envio de mensagens. O app deve permanecer aberto durante esta primeira prova.
+
+Consulte `docs/ARCHITECTURE.md` para o plano técnico.
