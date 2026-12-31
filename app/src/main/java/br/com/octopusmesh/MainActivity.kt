@@ -193,8 +193,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { stopMesh() }
         }, matchWidth())
         input = EditText(this).apply {
-            hint = "Digite sua mensagem"; setTextColor(0xFFFFFFFF.toInt())
+            hint = "Digite sua mensagem (até 120 caracteres)"; setTextColor(0xFFFFFFFF.toInt())
             setHintTextColor(0xFF9994A8.toInt())
+            filters = arrayOf(android.text.InputFilter.LengthFilter(120))
         }
         root.addView(input, matchWidth())
         root.addView(Button(this).apply {
@@ -315,7 +316,8 @@ class MainActivity : AppCompatActivity() {
         val notify = characteristic ?: return
         try {
             notify.value = outgoing
-            server?.connectedDevices?.filter { it.address != incomingAddress }?.forEach { device ->
+            (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).getConnectedDevices(BluetoothProfile.GATT_SERVER)
+                .filter { it.address != incomingAddress }.forEach { device ->
                 if (Build.VERSION.SDK_INT >= 33) server?.notifyCharacteristicChanged(device, notify, false, outgoing)
                 else {
                     @Suppress("DEPRECATION")
