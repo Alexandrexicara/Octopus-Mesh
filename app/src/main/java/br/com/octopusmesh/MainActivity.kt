@@ -42,6 +42,11 @@ class MainActivity : AppCompatActivity() {
         get() = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
     private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(statusCode: Int, service: BluetoothGattService) {
+            if (statusCode == BluetoothGatt.GATT_SUCCESS && service.uuid == SERVICE) startRadioIo()
+            else runOnUiThread { updateStatus("Falha ao registrar serviço BLE.") }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, statusCode: Int, newState: Int) {
             runOnUiThread {
                 appendLog(if (newState == BluetoothProfile.STATE_CONNECTED) "Nó conectado: ${device.address}"
@@ -94,7 +99,7 @@ class MainActivity : AppCompatActivity() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, statusCode: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && statusCode == BluetoothGatt.GATT_SUCCESS) {
                 connected[gatt.device.address] = gatt
-                try { gatt.discoverServices() } catch (_: SecurityException) {}
+                try { gatt.requestMtu(247) } catch (_: SecurityException) { try { gatt.discoverServices() } catch (_: Exception) {} }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 ready.remove(gatt.device.address)
                 connected.remove(gatt.device.address)
@@ -102,6 +107,10 @@ class MainActivity : AppCompatActivity() {
                 gatt.close()
             }
             runOnUiThread { updatePeers() }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, statusCode: Int) {
+            try { gatt.discoverServices() } catch (_: SecurityException) {}
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, statusCode: Int) {
@@ -248,20 +257,44 @@ class MainActivity : AppCompatActivity() {
             service.addCharacteristic(ch)
             characteristic = ch
             server = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).openGattServer(this, serverCallback)
-            if (server?.addService(service) != true) { updateStatus("Não foi possível abrir o serviço BLE."); return }
-            val settings = AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build()
-            val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
-            a.bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
-            val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()
-            val scan = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-            a.bluetoothLeScanner?.startScan(listOf(filter), scan, scanCallback)
             running = true
-            updateStatus("Ativo: anunciando e procurando outros celulares.")
-            appendLog("Rede BLE iniciada. Mensagens podem ser encaminhadas pelos nós conectados.")
+            if (server?.addService(service) != true) {
+                running = false
+                updateStatus("Não foi possível registrar o serviço BLE.")
+                return
+            }
+            updateStatus("Preparando rádio local...")
         } catch (e: Exception) {
             updateStatus("Erro ao iniciar BLE: ${e.message}")
             appendLog("Confira Bluetooth e permissões.")
+        }
+    }
+
+    @Suppress("MissingPermission")
+    private fun startRadioIo() {
+        if (!running) return
+        val a = adapter ?: return
+        try {
+            val settings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                .setConnectable(true).build()
+            val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE))
+                .setIncludeDeviceName(false).build()
+            val advertiser = a.bluetoothLeAdvertiser
+            val scanner = a.bluetoothLeScanner
+            if (advertiser == null || scanner == null) {
+                updateStatus("Bluetooth LE não disponível neste celular.")
+                return
+            }
+            advertiser.startAdvertising(settings, data, advertiseCallback)
+            val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()
+            val scan = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            scanner.startScan(listOf(filter), scan, scanCallback)
+            updateStatus("Ativo: anunciando e procurando outros celulares.")
+            appendLog("Rádio BLE iniciado. Enlace e retransmissão são locais, sem internet.")
+        } catch (e: Exception) {
+            updateStatus("Erro ao ativar rádio: ${e.message}")
         }
     }
 
